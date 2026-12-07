@@ -79,17 +79,34 @@ async def test_reload_dedup_and_catchup_before_start(hass, entry, client, hass_s
     assert hass.states.get("event.librus_new_message").state == before
 
 
-async def test_failure_preserves_state_and_last_sync(hass, entry, client, hass_storage):
+@pytest.mark.parametrize("error", ["connection_failed", "invalid_message_metadata"])
+async def test_failure_preserves_state_and_last_sync(hass, entry, client, hass_storage, error):
     coordinator = await setup(hass, entry)
     previous = hass.states.get("sensor.librus_last_successful_sync").state
     stored = hass_storage[f"{DOMAIN}.{entry.entry_id}"]["data"].copy()
-    client.fetch_inbox.side_effect = ApiError("connection_failed")
+    client.fetch_inbox.side_effect = ApiError(error)
     await coordinator.async_refresh()
     assert hass.states.get("sensor.librus_unread_messages").state == "unavailable"
     assert hass.states.get("sensor.librus_latest_message").state == "unavailable"
     assert "preview" not in hass.states.get("sensor.librus_latest_message").attributes
     assert hass.states.get("sensor.librus_last_successful_sync").state == previous
     assert hass_storage[f"{DOMAIN}.{entry.entry_id}"]["data"] == stored
+
+    # Once parsing succeeds, catch up on every unseen message, including read ones.
+    client.fetch_inbox.side_effect = None
+    client.fetch_inbox.return_value = Inbox((message(3, read=True), message(2), message(1)), 2)
+    published = []
+    coordinator.events_ready = True
+    coordinator.publish = published.append
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    assert hass.states.get("sensor.librus_unread_messages").state == "2"
+    assert hass.states.get("sensor.librus_latest_message").attributes["message_id"] == "3"
+    assert [message.message_id for message in published] == ["2", "3"]
+    assert hass_storage[f"{DOMAIN}.{entry.entry_id}"]["data"]["seen_ids"] == ["1", "2", "3"]
+    await coordinator.async_refresh()
+    assert [message.message_id for message in published] == ["2", "3"]
+    client.read_message.assert_not_called()
 
 
 async def test_archive_and_empty_inbox_do_not_emit_old_messages(hass, entry, client):

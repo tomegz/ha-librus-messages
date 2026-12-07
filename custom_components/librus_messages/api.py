@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import codecs
 import json
 import re
 from collections.abc import Awaitable, Callable
@@ -121,7 +122,11 @@ def parse_message(row: Any) -> Message:
         encoded = row["content"]
         if not isinstance(encoded, str) or len(encoded) > 100_000:
             raise ValueError
-        preview = base64.b64decode(encoded, validate=True).decode("utf-8")
+        # Librus cuts previews at a byte limit, sometimes inside a UTF-8 character.
+        # Decode complete characters only; malformed sequences still raise an error.
+        preview = codecs.getincrementaldecoder("utf-8")().decode(
+            base64.b64decode(encoded, validate=True), final=False
+        )
         sender = row["senderName"]
         subject = row["topic"]
         read_date = row["readDate"]

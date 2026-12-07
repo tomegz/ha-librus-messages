@@ -138,6 +138,54 @@ def test_decode_preview_and_timezone():
     assert parse_message(row(sendDate="2026-07-01T12:00:00")).sent_at.hour == 10
 
 
+@pytest.mark.parametrize("character", ["ą", "€", "📩"])
+def test_preview_truncated_inside_utf8_character(character):
+    encoded_character = character.encode("utf-8")
+    for kept_bytes in range(1, len(encoded_character)):
+        prefix = "a" * (100 - kept_bytes)
+        preview_bytes = prefix.encode() + encoded_character[:kept_bytes]
+        preview = base64.b64encode(preview_bytes).decode()
+        assert parse_message(row(content=preview)).preview == prefix
+    complete = "Przykład " + character
+    assert (
+        parse_message(row(content=base64.b64encode(complete.encode()).decode())).preview == complete
+    )
+
+
+@pytest.mark.parametrize("preview_bytes", [b"abc\xff", b"abc\xc4x", b"abc\x80", b"abc\xed\xa0\x80"])
+def test_preview_invalid_utf8_is_still_rejected(preview_bytes):
+    with pytest.raises(ApiError, match="^invalid_message_metadata$"):
+        parse_message(row(content=base64.b64encode(preview_bytes).decode()))
+
+
+def test_preview_invalid_base64_is_still_rejected():
+    with pytest.raises(ApiError, match="^invalid_message_metadata$"):
+        parse_message(row(content="not base64"))
+
+
+async def test_paginated_inbox_with_truncated_preview_still_syncs():
+    preview = base64.b64encode(b"a" * 99 + "ą".encode()[:1]).decode()
+    async with aiohttp.ClientSession() as session:
+        api = LibrusClient(session, "example-login", "example-password")
+        api._authenticated = True
+        with aioresponses() as mock:
+            mock.get(
+                MESSAGES + "/api/inbox/messages?page=1&limit=10",
+                payload={"data": [row(i) for i in range(1, 11)], "total": 11},
+            )
+            mock.get(
+                MESSAGES + "/api/inbox/messages?page=2&limit=10",
+                payload={"data": [row(11, content=preview)], "total": 11},
+            )
+            mock.get(MESSAGES + "/api/inbox/unreadMessagesCount", payload={"data": {"inbox": 2}})
+            inbox = await api.fetch_inbox()
+            assert len(inbox.messages) == 11
+            assert inbox.latest.message_id == "11"
+            assert inbox.latest.preview == "a" * 99
+            assert inbox.unread == 2
+            assert not any("/messages/" in str(url) for _, url in mock.requests)
+
+
 @pytest.mark.parametrize(
     "url",
     [
